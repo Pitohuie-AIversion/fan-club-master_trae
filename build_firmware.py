@@ -13,10 +13,11 @@ Fan Club MkIV - 自动化固件编译脚本
     python build_firmware.py --verbose  # 详细输出
 """
 
-import os
+import shutil
 import sys
 import subprocess
 import argparse
+import tempfile
 import time
 from pathlib import Path
 
@@ -91,7 +92,6 @@ class FirmwareBuilder:
         if build_dir.exists():
             self.log(f"清理构建目录: {build_dir}")
             try:
-                import shutil
                 shutil.rmtree(build_dir)
                 self.log("构建目录已清理", "SUCCESS")
             except Exception as e:
@@ -140,25 +140,29 @@ class FirmwareBuilder:
             compile_time = time.time() - start_time
             
             if result.returncode == 0:
-                self.log(f"{project_name} 编译成功 ({compile_time:.1f}s)", "SUCCESS")
-                
-                # 查找生成的 bin 文件
-                bin_files = list(project_dir.glob(f"BUILD/{self.target}/{self.toolchain}/*.bin"))
-                if bin_files:
-                    bin_file = bin_files[0]
-                    file_size = bin_file.stat().st_size
-                    self.log(f"生成固件: {bin_file.name} ({file_size:,} bytes)")
-                    
+                # Mbed may leave unrelated images in an incremental build tree.
+                build_dir = project_dir / "BUILD" / self.target / self.toolchain
+                bin_file = build_dir / f"{project_dir.name}.bin"
+                file_size = bin_file.stat().st_size if bin_file.is_file() else 0
+                if not file_size:
+                    error = f"未生成预期固件或文件为空: {bin_file.name}"
+                    self.log(error, "ERROR")
                     self.build_results.append({
                         "project": project_name,
-                        "success": True,
+                        "success": False,
                         "time": compile_time,
-                        "bin_file": bin_file,
-                        "size": file_size
+                        "error": error
                     })
-                    return True
-                else:
-                    self.log(f"{project_name} 编译成功但未找到 bin 文件", "WARNING")
+                    return False
+                self.log(f"生成固件: {bin_file.name} ({file_size:,} bytes)", "SUCCESS")
+                self.build_results.append({
+                    "project": project_name,
+                    "success": True,
+                    "time": compile_time,
+                    "bin_file": bin_file,
+                    "size": file_size
+                })
+                return True
                     
             else:
                 self.log(f"{project_name} 编译失败", "ERROR")
@@ -196,9 +200,6 @@ class FirmwareBuilder:
         """复制生成的固件到输出目录"""
         self.log("复制固件文件...")
         
-        # 创建输出目录
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        
         copied_count = 0
         for result in self.build_results:
             if result["success"] and "bin_file" in result:
@@ -206,12 +207,17 @@ class FirmwareBuilder:
                 dst_file = self.output_dir / src_file.name
                 
                 try:
-                    import shutil
-                    shutil.copy2(src_file, dst_file)
+                    self.output_dir.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=self.output_dir) as staging:
+                        candidate = Path(staging) / src_file.name
+                        shutil.copy2(src_file, candidate)
+                        candidate.replace(dst_file)
                     self.log(f"已复制: {src_file.name} -> {dst_file}")
                     copied_count += 1
-                except Exception as e:
-                    self.log(f"复制失败 {src_file.name}: {e}", "ERROR")
+                except OSError as e:
+                    result["success"] = False
+                    result["error"] = f"复制失败 {src_file.name}: {e}"
+                    self.log(result["error"], "ERROR")
                     
         if copied_count > 0:
             self.log(f"已复制 {copied_count} 个固件文件到 {self.output_dir}", "SUCCESS")
@@ -223,6 +229,9 @@ class FirmwareBuilder:
         total_time = time.time() - self.start_time
         success_count = sum(1 for r in self.build_results if r["success"])
         total_count = len(self.build_results)
+        if not total_count:
+            self.log("没有可报告的构建结果", "ERROR")
+            return False
         
         self.log("=" * 50)
         self.log("编译报告")
@@ -255,6 +264,7 @@ class FirmwareBuilder:
     def build_all(self, clean=False, verbose=False):
         """编译所有固件"""
         self.start_time = time.time()
+        self.build_results.clear()
         self.log("开始 Fan Club MkIV 固件编译")
         
         # 检查环境
@@ -292,6 +302,8 @@ class FirmwareBuilder:
         return success and report_success
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Fan Club MkIV 固件编译工具")
     parser.add_argument("--clean", action="store_true", 
                        help="编译前清理构建目录")
