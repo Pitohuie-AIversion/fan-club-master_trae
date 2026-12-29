@@ -13,6 +13,7 @@ Fan Club MkIV - 自动化固件编译脚本
     python build_firmware.py --verbose  # 详细输出
 """
 
+import hashlib
 import shutil
 import sys
 import subprocess
@@ -140,10 +141,11 @@ class FirmwareBuilder:
             compile_time = time.time() - start_time
             
             if result.returncode == 0:
-                # Mbed may leave unrelated images in an incremental build tree.
+                # Mbed may reuse the expected image in an incremental build.
                 build_dir = project_dir / "BUILD" / self.target / self.toolchain
                 bin_file = build_dir / f"{project_dir.name}.bin"
-                file_size = bin_file.stat().st_size if bin_file.is_file() else 0
+                image = bin_file.read_bytes() if bin_file.is_file() else b""
+                file_size = len(image)
                 if not file_size:
                     error = f"未生成预期固件或文件为空: {bin_file.name}"
                     self.log(error, "ERROR")
@@ -160,7 +162,8 @@ class FirmwareBuilder:
                     "success": True,
                     "time": compile_time,
                     "bin_file": bin_file,
-                    "size": file_size
+                    "size": file_size,
+                    "digest": hashlib.sha256(image).digest(),
                 })
                 return True
                     
@@ -196,34 +199,72 @@ class FirmwareBuilder:
             })
             return False
             
-    def copy_binaries(self):
-        """复制生成的固件到输出目录"""
-        self.log("复制固件文件...")
-        
-        copied_count = 0
-        for result in self.build_results:
-            if result["success"] and "bin_file" in result:
-                src_file = result["bin_file"]
-                dst_file = self.output_dir / src_file.name
-                
+    def _publish_binaries(self):
+        """先核对全部镜像并备份旧文件，遇到替换失败时回滚。"""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(dir=self.output_dir))
+        pending = []
+        published = []
+        keep_backups = False
+        try:
+            for result in self.build_results:
+                src = result["bin_file"]
+                dst = self.output_dir / src.name
+                candidate = staging / src.name
+                shutil.copy2(src, candidate)
+                if hashlib.sha256(candidate.read_bytes()).digest() != result["digest"]:
+                    raise OSError(f"编译后固件内容发生变化: {src.name}")
+
+                backup = None
+                if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                    raise OSError(f"输出目标不是普通文件: {dst}")
+                if dst.exists():
+                    original = hashlib.sha256(dst.read_bytes()).digest()
+                    if original == result["digest"]:
+                        continue
+                    backup = staging / (src.name + ".previous")
+                    shutil.copy2(dst, backup)
+                    if hashlib.sha256(backup.read_bytes()).digest() != original:
+                        raise OSError(f"旧固件备份校验失败: {src.name}")
+                pending.append((candidate, dst, backup))
+
+            for candidate, dst, backup in pending:
+                candidate.replace(dst)
+                published.append((dst, backup))
+        except BaseException:
+            for dst, backup in reversed(published):
                 try:
-                    self.output_dir.mkdir(parents=True, exist_ok=True)
-                    with tempfile.TemporaryDirectory(dir=self.output_dir) as staging:
-                        candidate = Path(staging) / src_file.name
-                        shutil.copy2(src_file, candidate)
-                        candidate.replace(dst_file)
-                    self.log(f"已复制: {src_file.name} -> {dst_file}")
-                    copied_count += 1
-                except OSError as e:
-                    result["success"] = False
-                    result["error"] = f"复制失败 {src_file.name}: {e}"
-                    self.log(result["error"], "ERROR")
-                    
-        if copied_count > 0:
-            self.log(f"已复制 {copied_count} 个固件文件到 {self.output_dir}", "SUCCESS")
+                    if backup is None:
+                        dst.unlink()
+                    else:
+                        backup.replace(dst)
+                except OSError as error:
+                    keep_backups = True
+                    self.log(f"回滚 {dst} 失败: {error}，已保留恢复目录 {staging}", "ERROR")
+            raise
+        finally:
+            if not keep_backups:
+                shutil.rmtree(staging, ignore_errors=True)
+
+    def copy_binaries(self):
+        """仅发布完整的固件组合。"""
+        if not self.build_results:
+            return
+        if not all(r["success"] for r in self.build_results):
+            error = "部分固件编译失败，未发布本批固件"
         else:
-            self.log("没有固件文件被复制", "WARNING")
-            
+            try:
+                self._publish_binaries()
+            except OSError as exc:
+                error = f"固件发布失败: {exc}"
+            else:
+                self.log(f"固件已就绪: {self.output_dir}", "SUCCESS")
+                return
+        self.log(error, "ERROR")
+        for result in self.build_results:
+            if result["success"]:
+                result.update(success=False, error=error)
+
     def generate_report(self):
         """生成编译报告"""
         total_time = time.time() - self.start_time
